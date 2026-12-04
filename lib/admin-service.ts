@@ -584,13 +584,14 @@ export async function listPendingLeaveRequests(): Promise<AdminLeaveRequest[]> {
 // Already-decided requests, newest first, so a manager can reverse a call a
 // team lead made. RLS scopes the rows: leads see their team (read-only in the
 // UI), managers see their teams, HR sees everyone.
-export async function listReviewedLeaveRequests(): Promise<AdminLeaveRequest[]> {
+// Most recently entered first; the Decided tab asks for more with "Show older".
+export async function listReviewedLeaveRequests(limit = 100): Promise<AdminLeaveRequest[]> {
   const { data, error } = await client()
     .from("leave_requests")
     .select("id,employee_id,leave_type,starts_on,ends_on,working_days,status,medical_certificate_path,profiles!leave_requests_employee_id_fkey(full_name)")
     .in("status", ["approved", "rejected"])
     .order("created_at", { ascending: false })
-    .limit(50);
+    .limit(limit);
   if (error) throw error;
   return (data ?? []).map((row) => {
     const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;

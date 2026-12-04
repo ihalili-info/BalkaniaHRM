@@ -3977,7 +3977,15 @@ function Leaves({
         <LeaveTypeFilter value={typeFilter} onChange={setTypeFilter} />
       )}
       {showTabs && view === "planner" ? (
-        <LeavePlanner setNotice={setNotice} employees={peopleLoaded ? employees : null} typeFilter={typeFilter} filter={filter} />
+        <LeavePlanner
+          setNotice={setNotice}
+          employees={peopleLoaded ? employees : null}
+          typeFilter={typeFilter}
+          filter={filter}
+          isHrAdmin={isHrAdmin}
+          isManager={isManager}
+          currentUserId={currentUserId}
+        />
       ) : showTabs && view === "upcoming" ? (
         <UpcomingLeave typeFilter={typeFilter} filter={filter} />
       ) : showTabs && view === "decided" ? (
@@ -4011,11 +4019,17 @@ function LeavePlanner({
   employees,
   typeFilter,
   filter,
+  isHrAdmin,
+  isManager,
+  currentUserId,
 }: NoticeProps & {
   // null while the employee list is still loading.
   employees: Map<string, AdminEmployee> | null;
   typeFilter: LeaveTypeFilterValue;
   filter: LeaveFilter;
+  isHrAdmin: boolean;
+  isManager: boolean;
+  currentUserId: string;
 }) {
   const today = toIsoDate(new Date());
   const [month, setMonth] = useState(monthStartOf(today));
@@ -4026,6 +4040,12 @@ function LeavePlanner({
   // Double-clicking an empty day opens this (record_leave_for_employee:
   // HR for anyone, managers / team leads for the people they supervise).
   const [recording, setRecording] = useState<{ employee: AdminEmployee; date: string } | null>(null);
+  // Clicking a coloured day opens that leave (details + cancel).
+  const [viewing, setViewing] = useState<{ employee: AdminEmployee; leave: RosterLeave } | null>(null);
+  // Mirrors cancel_leave_request: HR anyone, a manager their reports (the
+  // planner only lists people they can see), a team lead only leave they
+  // recorded. The server re-checks either way.
+  const canCancel = (l: RosterLeave) => isHrAdmin || isManager || l.recordedBy === currentUserId;
   const [reloadKey, setReloadKey] = useState(0);
 
   const [y, m] = month.split("-").map(Number);
@@ -4112,8 +4132,21 @@ function LeavePlanner({
         <span><i className="planner-swatch other" /> Other</span>
         <span><i className="planner-swatch pending" /> Pending approval</span>
         <span><i className="planner-swatch holiday" /> Bank holiday</span>
-        <span className="planner-hint">Double-click a day to record leave</span>
+        <span className="planner-hint">Click a coloured day to view or cancel it · double-click an empty day to record leave</span>
       </div>
+      {viewing && (
+        <PlannerLeaveDetailsModal
+          employee={viewing.employee}
+          leave={viewing.leave}
+          canCancel={canCancel(viewing.leave)}
+          onClose={() => setViewing(null)}
+          onCancelled={(message) => {
+            setViewing(null);
+            setNotice(message);
+            setReloadKey((k) => k + 1);
+          }}
+        />
+      )}
       {recording && (
         <PlannerLeaveModal
           employee={recording.employee}
@@ -4194,14 +4227,13 @@ function LeavePlanner({
                           key={d}
                           role="gridcell"
                           className={`${classes}${l ? "" : " can-add"}`}
-                          title={title ?? `${person.fullName}, ${formatDate(d)}: double-click to record leave`}
-                          onDoubleClick={() =>
+                          title={
                             l
-                              ? setNotice(
-                                  `${person.fullName} already has ${leaveTypeLabel(l.leaveType).toLowerCase()} leave ${formatDate(l.startsOn)} – ${formatDate(l.endsOn)}. Change or cancel it from the Requests or Decided tab.`,
-                                )
-                              : setRecording({ employee: person, date: d })
+                              ? `${title} · click for details`
+                              : (title ? `${title} · ` : "") + `${person.fullName}, ${formatDate(d)}: double-click to record leave`
                           }
+                          onClick={l ? () => setViewing({ employee: person, leave: l }) : undefined}
+                          onDoubleClick={l ? undefined : () => setRecording({ employee: person, date: d })}
                         />
                       );
                     })}
@@ -4213,6 +4245,102 @@ function LeavePlanner({
         </section>
       )}
     </>
+  );
+}
+
+// One leave booking, opened by clicking it in the Planner, with Cancel. The
+// cancel goes through cancel_leave_request like the Decided tab's: approved
+// days go back to the balance, a pending request is simply withdrawn, and the
+// reason is added to the request's note. It cancels the whole booking --
+// for a multi-day booking where some days stay, re-record those afterwards.
+function PlannerLeaveDetailsModal({
+  employee,
+  leave,
+  canCancel,
+  onClose,
+  onCancelled,
+}: {
+  employee: AdminEmployee;
+  leave: RosterLeave;
+  canCancel: boolean;
+  onClose: () => void;
+  onCancelled: (message: string) => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const single = leave.startsOn === leave.endsOn;
+  const when = single ? formatDate(leave.startsOn) : `${formatDate(leave.startsOn)} – ${formatDate(leave.endsOn)}`;
+  const approved = leave.status === "approved";
+
+  async function handleCancel() {
+    setError(null);
+    setSaving(true);
+    try {
+      await cancelLeaveRequest(leave.id, reason);
+      onCancelled(
+        approved
+          ? `${employee.fullName}'s ${leaveTypeLabel(leave.leaveType).toLowerCase()} leave (${when}) was cancelled and the days returned to their balance.`
+          : `${employee.fullName}'s leave request (${when}) was withdrawn.`,
+      );
+    } catch (err) {
+      setError(errorMessage(err, "Couldn't cancel the leave."));
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="admin-modal-overlay" onClick={onClose}>
+      <div className="admin-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="admin-modal-header">
+          <h2>{employee.fullName}</h2>
+          <button className="icon-action" onClick={onClose} aria-label="Close"><Icon name="x" size={16} /></button>
+        </div>
+        <div className="admin-login-form">
+          <dl className="leave-details">
+            <dt>Leave</dt>
+            <dd>{leaveTypeLabel(leave.leaveType)}</dd>
+            <dt>Dates</dt>
+            <dd>{when}</dd>
+            <dt>Status</dt>
+            <dd><span className={`pill ${leaveStatusClass(leave.status)}`}>{approved ? "Approved" : "Pending approval"}</span></dd>
+            {leave.note && (
+              <>
+                <dt>Note</dt>
+                <dd className="pre-wrap">{leave.note}</dd>
+              </>
+            )}
+          </dl>
+          {canCancel ? (
+            <>
+              <h3 className="form-section">Cancel this leave</h3>
+              <p className="muted">
+                {approved
+                  ? "The days go back to their balance."
+                  : "The request is withdrawn; no days were taken off their balance."}
+                {!single && ` This cancels the whole booking (${when}). To keep some of the days, record them again afterwards by double-clicking them.`}
+              </p>
+              <label>
+                Reason <span className="field-optional">optional</span>
+                <textarea value={reason} onChange={(e) => setReason(e.target.value)} disabled={saving} rows={2} placeholder="e.g. Came in to work after all" />
+                <small className="field-hint">Saved on the request, with your name.</small>
+              </label>
+            </>
+          ) : (
+            <p className="muted">Only HR, their manager or whoever recorded this leave can cancel it.</p>
+          )}
+          {error && <p className="form-error"><Icon name="warning" size={14} />{error}</p>}
+          <div className="admin-modal-actions">
+            <button type="button" className="outline-button" onClick={onClose} disabled={saving}>Close</button>
+            {canCancel && (
+              <button type="button" className="outline-button danger-outline" onClick={handleCancel} disabled={saving}>
+                {saving ? "Cancelling…" : approved ? "Cancel leave" : "Withdraw request"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -4317,16 +4445,21 @@ function DecidedLeave({
   const [rows, setRows] = useState<AdminLeaveRequest[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Newest decisions first; "Show older" raises this. Searching only looks
+  // through what's loaded, so older requests need it (or the Planner).
+  const [limit, setLimit] = useState(100);
 
   function load() {
-    listReviewedLeaveRequests()
+    listReviewedLeaveRequests(limit)
       .then(setRows)
       .catch((err) => setError(errorMessage(err, "Couldn't load decided leave requests.")));
   }
 
   useEffect(() => {
     load();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [limit]);
+  const hasOlder = (rows?.length ?? 0) >= limit;
 
   async function cancel(row: AdminLeaveRequest) {
     const refunds = row.status === "approved";
@@ -4377,7 +4510,14 @@ function DecidedLeave({
   ) : rows.length === 0 ? (
     <EmptyPanel icon="calendar" title="Nothing decided yet" note="Approved and rejected requests appear here." />
   ) : visible.length === 0 ? (
-    <LeaveFilteredEmpty what="decided" typeFilter={typeFilter} filter={filter} />
+    <>
+      <LeaveFilteredEmpty what="decided" typeFilter={typeFilter} filter={filter} />
+      {hasOlder && (
+        <div className="load-older">
+          <button className="outline-button" onClick={() => setLimit((n) => n + 200)}>Search older decisions too</button>
+        </div>
+      )}
+    </>
   ) : (
     <section className="panel">
       <div className="panel-title">
@@ -4430,6 +4570,12 @@ function DecidedLeave({
           )}
         </div>
       ))}
+      {hasOlder && (
+        <div className="load-older">
+          <span className="muted">Showing the {rows.length} most recently entered decisions.</span>
+          <button className="outline-button" onClick={() => setLimit((n) => n + 200)}>Show older</button>
+        </div>
+      )}
     </section>
   );
 }

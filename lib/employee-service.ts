@@ -209,6 +209,11 @@ export async function submitLeaveRequest(input: LeaveRequestInput): Promise<Leav
 export async function cancelMyLeaveRequest(requestId: string): Promise<void> {
   const { error } = await client().rpc("cancel_leave_request", { p_request_id: requestId, p_reason: null });
   if (error) throw error;
+  // Email HR (notify-leave-cancelled). Fire-and-forget: the cancel has already
+  // happened, so a missing function or SMTP problem mustn't show as a failure.
+  client()
+    .functions.invoke("notify-leave-cancelled", { body: { requestId } })
+    .catch(() => undefined);
 }
 
 // Cancels the original and files a new pending request for the new dates, so
